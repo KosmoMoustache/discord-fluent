@@ -1,89 +1,107 @@
-use std::fs::{self, File};
-use std::io::Write;
+//! Generate Discord CSS from the mappings filtered in stage two.
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs;
 use std::path::Path;
 
-use crate::data::Glyphs;
+use crate::data::{Emoji, Mapping};
 
-pub struct DiscordFilenames<'a> {
-    pub three_d: &'a str,
-    pub color: &'a str,
-    pub flat: &'a str,
-    pub hc: &'a str,
-    pub animated: &'a str,
-}
-
-fn create_css_file(path: &Path, filename: &str) -> File {
-    File::create(path.join(filename))
-        .expect(format!("Failed to create CSS file {}/{}", path.display(), filename).as_ref())
-}
-
-pub fn generate(
-    tree_path: &Path,
-    out_path: &Path,
-    discord: bool,
-    discord_filenames: Option<DiscordFilenames>,
-) {
-    let tree_content = fs::read_to_string(tree_path)
-        .expect(format!("Failed to read {}", out_path.display()).as_ref());
-    let glyphs: Vec<Glyphs> = serde_json::from_str(&tree_content)
-        .expect(format!("Failed to create {}", out_path.display()).as_ref());
-
-    gen_css_default(&glyphs, out_path);
-
-    if discord && discord_filenames.is_some() {
-        gen_css_discord(&glyphs, out_path, discord_filenames.unwrap());
-    }
-}
-
-fn gen_css_default(glyphs: &Vec<Glyphs>, path: &Path) {
-    let mut file = create_css_file(path, "fluent_default.css");
-
-    for _glyph in glyphs {
-        let glyph = _glyph.glyph.as_str();
-        file.write_all(format!(".{}:before {{ content: \"{}\"; }}\n", glyph, glyph).as_bytes())
-            .unwrap();
-    }
-
-    println!("CSS generated at {:?}", path.join("fluent_default.css"));
-}
-
-fn gen_css_discord(glyphs: &Vec<Glyphs>, path: &Path, discord_filenames: DiscordFilenames) {
-    fn _write_css(file: &mut File, glyph: &str, url: Option<&String>) {
-        if let Some(u) = url {
-            file.write_all(
-                format!("img[alt|=\"{}\"] {{ content: url(\"{}\"); }}\n", glyph, u).as_bytes(),
-            )
-            .unwrap();
+/// Escape a value for use inside a quoted CSS string.
+fn css_string(value: &str) -> String {
+    let mut escaped = String::new();
+    for c in value.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            c if c.is_control() => escaped.push_str(&format!("\\{:x} ", c as u32)),
+            _ => escaped.push(c),
         }
     }
+    escaped
+}
 
-    let mut file_3d = create_css_file(path, discord_filenames.three_d);
-    let mut file_color = create_css_file(path, discord_filenames.color);
-    let mut file_flat = create_css_file(path, discord_filenames.flat);
-    let mut file_hight_contrast = create_css_file(path, discord_filenames.hc);
-    let mut file_animated = create_css_file(path, discord_filenames.animated);
+/// Build Discord image selectors from a glyph and its supported aliases.
+fn selectors(emoji: &Emoji) -> String {
+    let mut glyphs = BTreeSet::new();
+    glyphs.insert(emoji.glyph.clone());
+    glyphs.insert(emoji.glyph.chars().filter(|c| *c != '\u{fe0f}').collect());
+    let mut selectors: Vec<_> = glyphs
+        .into_iter()
+        .map(|glyph| format!("img[alt=\"{}\"]", css_string(&glyph)))
+        .collect();
+    selectors.extend(emoji.aliases.iter().map(|alias| {
+        format!(
+            "img[data-type=\"emoji\"][data-name=\":{}:\"]",
+            css_string(alias)
+        )
+    }));
+    selectors.join(", ")
+}
 
-    for _glyph in glyphs {
-        let glyph = _glyph.glyph.as_str();
-        let url_3d = _glyph.url.three_d.as_ref();
-        let url_color = _glyph.url.color.as_ref();
-        let url_flat = _glyph.url.flat.as_ref();
-        let url_high_contrast = _glyph.url.high_contrast.as_ref();
-        let url_animated = _glyph.url.animated.as_ref();
-
-        _write_css(&mut file_3d, glyph, url_3d);
-        _write_css(&mut file_color, glyph, url_color);
-        _write_css(&mut file_flat, glyph, url_flat);
-        _write_css(&mut file_hight_contrast, glyph, url_high_contrast);
-        _write_css(&mut file_animated, glyph, url_animated.or(url_3d));
+/// Generate rules for an image variant, using the fallback when it is missing.
+fn styles(mapping: &Mapping, variant: &str, fallback: Option<&str>) -> String {
+    let mut result = String::new();
+    for emoji in &mapping.emojis {
+        let url = emoji
+            .variants
+            .get(variant)
+            .or_else(|| fallback.and_then(|key| emoji.variants.get(key)));
+        let Some(url) = url else { continue };
+        result.push_str(&format!(
+            "{} {{ content: url(\"{}\"); }}\n",
+            selectors(emoji),
+            css_string(url)
+        ));
     }
+    result
+}
 
-    println!(
-        "CSS generated at: {}, {}, {}, {}, {}",
-        path.join("fluent_3d.css").display(),
-        path.join("fluent_color.css").display(),
-        path.join("fluent_flat.css").display(),
-        path.join("fluent_high_contrast.css").display(),
-        path.join("fluent_animated.css").display()
-    );
+/// Write all Fluent and Noto stylesheets from Discord-supported mappings.
+pub fn generate(fluent: &Mapping, noto: &Mapping, out: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(out)?;
+    for (filename, mapping, variant, fallback) in [
+        ("fluent_default.css", fluent, "three_d", None),
+        ("fluent_3d.css", fluent, "three_d", None),
+        ("fluent_color.css", fluent, "color", None),
+        ("fluent_flat.css", fluent, "flat", None),
+        ("fluent_high_contrast.css", fluent, "high_contrast", None),
+        ("fluent_animated.css", fluent, "animated", Some("three_d")),
+        ("noto_2d.css", noto, "two_d", None),
+        ("noto_3d.css", noto, "three_d", None),
+    ] {
+        fs::write(out.join(filename), styles(mapping, variant, fallback))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn css_uses_supported_aliases_and_falls_back_to_3d() {
+        let mapping = Mapping {
+            source: "test".into(),
+            emojis: vec![Emoji {
+                glyph: "❤️".into(),
+                name: "heart".into(),
+                unicode: "2764 FE0F".into(),
+                status: "fully-qualified".into(),
+                variants: BTreeMap::from([(
+                    "three_d".into(),
+                    "https://example.test/heart.png".into(),
+                )]),
+                aliases: vec!["heart".into()],
+            }],
+        };
+        let animated = styles(&mapping, "animated", Some("three_d"));
+        assert!(animated.contains("img[alt=\"❤️\"]"));
+        assert!(animated.contains("img[alt=\"❤\"]"));
+        assert!(animated.contains("img[data-type=\"emoji\"][data-name=\":heart:\"]"));
+        assert!(animated.contains("url(\"https://example.test/heart.png\")"));
+        assert!(styles(&mapping, "three_d", None)
+            .contains("content: url(\"https://example.test/heart.png\")"));
+        assert!(styles(&mapping, "flat", None).is_empty());
+    }
 }
